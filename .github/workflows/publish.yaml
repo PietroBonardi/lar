@@ -16,11 +16,17 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install build tools
-        run: pip install build twine
+      - name: Install dependencies & build tools
+        run: pip install -e ".[dev]" build twine
+
+      - name: Run tests
+        run: pytest -v
 
       - name: Build
         run: python -m build
+
+      - name: Check distribution
+        run: twine check dist/*
 
       - name: Publish to PyPI
         env:
