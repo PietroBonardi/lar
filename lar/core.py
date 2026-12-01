@@ -46,6 +46,12 @@ class LiftAreaRatio:
     """
 
     def __init__(self, n_percentiles: int = 100):
+        if (
+            not isinstance(n_percentiles, int)
+            or isinstance(n_percentiles, bool)
+            or n_percentiles < 2
+        ):
+            raise ValueError("n_percentiles must be an integer >= 2.")
         self.n_percentiles = n_percentiles
 
     def fit(self, scores, labels) -> LARResult:
@@ -55,13 +61,13 @@ class LiftAreaRatio:
         Parameters
         ----------
         scores : array-like  — model risk scores (higher = riskier)
-        labels   : array-like  — binary labels (1 = bad, 0 = good)
+        labels : array-like  — binary labels (1 = bad, 0 = good)
 
         Returns
         -------
         LARResult dataclass
         """
-        scores, labels = self._to_series(scores, labels)
+        scores, labels = self._validate_inputs(scores, labels)
         N = len(scores)
         B = int(labels.sum())
         ER = B / N
@@ -71,34 +77,37 @@ class LiftAreaRatio:
         )
 
         # --- bin into percentiles ---
-        cuts, labels = pd.qcut(
-            df.scores, self.n_percentiles, retbins=True, duplicates="drop"
+        cuts, bin_edges = pd.qcut(
+            df["scores"], self.n_percentiles, retbins=True, duplicates="drop"
         )
-        actual_bins = len(labels) - 1
+        actual_bins = len(bin_edges) - 1
         if actual_bins != self.n_percentiles:
             warnings.warn(
                 f"Duplicate edges detected — using {actual_bins} bins "
                 f"instead of {self.n_percentiles}."
             )
-        df.loc[:, "bin"] = cuts
+        if actual_bins == 0:
+            # All scores are identical: assign all observations to a single bin.
+            df["bin"] = 0
+        else:
+            df["bin"] = cuts
 
         # --- model lift (real scores) ---
         lift_model = self._compute_lift(df, N, ER)
 
-        # --- oracle lift (all labels ranked first, independent of model scores) ---
-        # Assign artificial scores: top B positions = labels, rest = goods
-        oracle_scores = pd.Series([float(N - i) for i in range(N)])
-        oracle_target = pd.Series([1] * B + [0] * (N - B))  # 1 * num_bad + 0 * num_good
+        # --- oracle lift (all positives ranked first, independent of model scores) ---
+        # Assign artificial scores: top B positions = positives, rest = negatives
+        oracle_scores = pd.Series(np.arange(N, 0, -1, dtype=float))
+        oracle_target = pd.Series([1] * B + [0] * (N - B), dtype=int)
         df_oracle = pd.DataFrame(
             {"scores": oracle_scores, "labels": oracle_target, "obs": 1}
         )
-        df_oracle.loc[:, "bin"] = pd.qcut(
-            df_oracle.scores, self.n_percentiles, duplicates="drop"
+        df_oracle["bin"] = pd.qcut(
+            df_oracle["scores"], self.n_percentiles, duplicates="drop"
         )
         lift_oracle = self._compute_lift(df_oracle, N, ER)
 
         # --- compute the area under ERR curve ---
-        # Compute the lift
         area_model = self._trapezoid_area(lift_model)
         area_oracle = self._trapezoid_area(lift_oracle)
         lar = round(area_model / area_oracle, 4)
@@ -121,6 +130,7 @@ class LiftAreaRatio:
         figsize: tuple[int, int] = (9, 5),
         save: bool = False,
         file_name: str = "",
+        show: bool = True,
     ) -> None:
         """
         Plot oracle, model, and random lift curves with shaded areas.
@@ -131,8 +141,12 @@ class LiftAreaRatio:
         title       : plot title
         figsize     : figure size
         save        : store plot
-        file_name   : file name
+        file_name   : file name (required when save=True)
+        show        : whether to call plt.show()
         """
+        if save and not file_name:
+            raise ValueError("file_name must be provided when save=True.")
+
         _COLOR_ORACLE = "#A0F2EA"
         _COLOR_ORACLE_LINE = "#71A39F"
         _COLOR_MODEL = "#2c6fad"
@@ -222,7 +236,10 @@ class LiftAreaRatio:
                 bbox_inches="tight",
                 facecolor="white",
             )
-        plt.show()
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
 
     def summary(self, result: LARResult) -> None:
         """Print a readable summary of the LAR result."""
@@ -230,7 +247,7 @@ class LiftAreaRatio:
         print("  Lift Area Ratio — Summary")
         print("=" * 45)
         print(f"  N (observations) : {result.N}")
-        print(f"  B (labels)         : {result.B}")
+        print(f"  B (positives)    : {result.B}")
         print(f"  Event rate (ER)  : {result.event_rate:.2%}")
         print(f"  Max err (oracle) : {1/result.event_rate:.2f}")
         print("-" * 45)
@@ -245,31 +262,66 @@ class LiftAreaRatio:
         print("=" * 45)
 
     @staticmethod
-    def _to_series(scores, labels):
-        if not isinstance(scores, pd.Series):
-            scores = pd.Series(scores)
-        if not isinstance(labels, pd.Series):
-            labels = pd.Series(labels)
-        return scores, labels
+    def _validate_inputs(scores, labels) -> tuple[pd.Series, pd.Series]:
+        scores = (
+            scores.reset_index(drop=True)
+            if isinstance(scores, pd.Series)
+            else pd.Series(scores)
+        )
+        labels = (
+            labels.reset_index(drop=True)
+            if isinstance(labels, pd.Series)
+            else pd.Series(labels)
+        )
+
+        if len(scores) != len(labels):
+            raise ValueError(
+                f"scores and labels must have the same length "
+                f"(got {len(scores)} and {len(labels)})."
+            )
+        if len(scores) == 0:
+            raise ValueError("scores and labels must not be empty.")
+        if scores.isna().any() or labels.isna().any():
+            raise ValueError("scores and labels must not contain NaN values.")
+
+        try:
+            scores_float = scores.astype(float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("scores must be numeric.") from exc
+        if not np.isfinite(scores_float).all():
+            raise ValueError("scores must contain only finite values.")
+
+        unique_labels = set(labels.unique())
+        if not unique_labels.issubset({0, 1}):
+            raise ValueError(
+                f"labels must be binary ({{0, 1}}), got {sorted(unique_labels, key=str)}."
+            )
+
+        labels_int = labels.astype(int)
+        n_pos = int(labels_int.sum())
+        if n_pos == 0 or n_pos == len(labels_int):
+            raise ValueError(
+                "labels must contain both positive (1) and negative (0) examples."
+            )
+
+        return scores_float, labels_int
 
     @staticmethod
     def _compute_lift(df: pd.DataFrame, N: int, ER: float) -> pd.DataFrame:
-        """Sort by scores descending, compute cumulative err at each percentile."""
+        """Sort by scores descending, compute cumulative err at each quantile bin."""
         dt = df.sort_values("scores", ascending=False).copy()
-        dt.loc[:, "cum_bads"] = dt["labels"].cumsum()
-        dt.loc[:, "cum_obs"] = dt["obs"].cumsum()
-        dt.loc[:, "percentile"] = (dt["cum_obs"] / N * 100).round(2)
-        dt.loc[:, "er"] = (dt["cum_bads"] / dt["cum_obs"]).round(4)
-        dt.loc[:, "err"] = (dt["er"] / ER).round(4)
+        dt["cum_bads"] = dt["labels"].cumsum()
+        dt["cum_obs"] = dt["obs"].cumsum()
+        dt["percentile"] = (dt["cum_obs"] / N * 100).round(2)
+        dt["er"] = (dt["cum_bads"] / dt["cum_obs"]).round(4)
+        dt["err"] = (dt["er"] / ER).round(4)
 
-        # downsample to percentile-level (keep last row per percentile bucket)
-        dt.loc[:, "pct_bucket"] = (dt["percentile"] * 1).round(0)
-        dt = dt.groupby("pct_bucket", as_index=False).last()
-        dt = dt.sort_values("pct_bucket")
+        # downsample to bin-level (keep last row per quantile bin)
+        dt = dt.groupby("bin", observed=True, sort=False).last().reset_index(drop=True)
 
         # prepend origin
         first_err = dt["err"].iloc[0]
-        origin = pd.DataFrame({"percentile": [0], "er": [ER], "err": [first_err]})
+        origin = pd.DataFrame({"percentile": [0.0], "er": [ER], "err": [first_err]})
         dt = pd.concat([origin, dt[["percentile", "er", "err"]]], ignore_index=True)
 
         return dt
