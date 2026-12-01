@@ -97,7 +97,7 @@ LiftAreaRatio(n_percentiles=100)
       y       :: array-like  # binary labels {0, 1}
 
   .summary(result)
-  .plot(result, title, figsize, save=False, file_name="")
+  .plot(result, title, figsize, save=False, file_name="", show=True)
 ```
 
 **`LARResult`**
@@ -120,6 +120,6 @@ LiftAreaRatio(n_percentiles=100)
 ```
 python     >= 3.10
 numpy      >= 2.2.0
-pandas     >= 2.3.0
+pandas     >= 2.2.3
 matplotlib >= 3.10.0
 ```
